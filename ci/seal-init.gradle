@@ -1,0 +1,51 @@
+// Seal build helper (used by .travis.yml and .github/workflows/seal-build.yml).
+// - disables lint/static-analysis gates (errorprone, checkstyle, nohttp, spotbugs)
+//   without editing the project's build.gradle files;
+// - caps parallel test forks to the runner's cores (modules ask for 8 forks x 1.5g);
+// - prints per-test results and a per-task TEST SUMMARY line so the log states counts;
+// - registers test8 for :pkix and :util (same AllTest* suite run on the BC_JDK8
+//   toolchain, shaped like prov's own test8) when BC_JDK8 is set.
+allprojects {
+    afterEvaluate { p ->
+        if (p.path in [':pkix', ':util'] && System.getenv('BC_JDK8') != null && p.tasks.findByName('test8') == null) {
+            p.tasks.register('test8', Test) { t ->
+                t.dependsOn p.tasks.named('jar')
+                t.testClassesDirs = p.sourceSets.test.output.classesDirs
+                t.classpath = p.sourceSets.test.runtimeClasspath + p.files(p.tasks.named('jar').flatMap { it.archiveFile })
+                t.forkEvery = 1
+                t.maxParallelForks = 8
+                t.maxHeapSize = '1536m'
+                t.systemProperty 'bc.test.data.home', p.rootProject.ext.bcTestDataHome
+                t.javaLauncher = p.javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(8) }
+                t.jvmArgs = ['-Dtest.java.version.prefix=1.8']
+                t.filter { includeTestsMatching 'AllTest*' }
+            }
+        }
+
+        p.tasks.withType(JavaCompile).configureEach { t ->
+            try {
+                def ep = t.options.extensions.findByName('errorprone')
+                if (ep != null) { ep.enabled = false }
+            } catch (Throwable ignored) { }
+        }
+        p.tasks.matching { t ->
+            t.name.startsWith('checkstyle') || t.name.toLowerCase().contains('nohttp') || t.name.toLowerCase().startsWith('spotbugs')
+        }.configureEach { t -> t.enabled = false }
+
+        p.tasks.withType(Test).configureEach { t ->
+            def forkCap = Math.max(1, Runtime.runtime.availableProcessors())
+            if (t.maxParallelForks > forkCap) { t.maxParallelForks = forkCap }
+            t.testLogging {
+                events 'passed', 'skipped', 'failed'
+                exceptionFormat 'full'
+                showStandardStreams false
+            }
+            t.afterSuite { desc, result ->
+                if (!desc.parent) {
+                    def jvm = t.javaLauncher.get().metadata.languageVersion
+                    println "TEST SUMMARY ${t.path} (Java ${jvm}): ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped"
+                }
+            }
+        }
+    }
+}

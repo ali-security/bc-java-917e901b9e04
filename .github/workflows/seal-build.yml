@@ -1,0 +1,33 @@
+name: seal-build
+
+# Seal: build-and-pack only. bc-java has no upstream GitHub workflow that builds or tests
+# (codeql.yml only analyses); its tests run on Travis (.travis.yml). This builds the
+# bcpkix jar on Temurin 25 GA (same JDK as the Travis legs), the JDK upstream's ci/test.sh and ci/pub.sh use.
+on:
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # setup-java's temurin resolver cannot select the 25 GA build (jdk-25+36) by version,
+      # so fetch the same Adoptium tarball the Travis legs use and install it as a jdkfile.
+      - name: Download Temurin jdk-25+36
+        run: curl -fsSL -o "$RUNNER_TEMP/jdk25.tar.gz" "https://api.adoptium.net/v3/binary/version/jdk-25%2B36/linux/x64/jdk/hotspot/normal/eclipse"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: ${{ runner.temp }}/jdk25.tar.gz
+          java-version: '25.0.0'
+          architecture: x64
+          cache: gradle
+      - run: java -version
+      - name: Build bcpkix jar
+        run: ./gradlew --no-daemon --console=plain -s --init-script ci/seal-init.gradle :pkix:jar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bcpkix-jar
+          path: pkix/build/libs/bcpkix-jdk18on-*.jar
+          if-no-files-found: error

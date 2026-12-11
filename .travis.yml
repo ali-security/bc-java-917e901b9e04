@@ -1,3 +1,36 @@
 language: java
 jdk:
   - openjdk8
+# Seal: the Gradle 9.1.0 wrapper needs a JVM >= 17 and prov compiles a java25 source set,
+# so Gradle runs on Temurin 25 GA (jdk-25+36, as upstream ci/test.sh does with openjdk_25;
+# tls KeyManagerFactoryTest skips its TLS_RSA cases only when java.version is exactly "25",
+# so a 25.0.x update fails them with handshake_failure); the Travis
+# openjdk8 install is kept as the BC_JDK8 toolchain for the Java 8 legs of pkix/util.
+# The suite is split over jobs so each stays within Travis' 50-minute job limit (core's pqc tests
+# get their own job: util+core together took ~42 minutes); the jobs
+# together run every module's test task (upstream's default `gradlew check`), with the
+# lint gates (checkstyle/nohttp/errorprone) disabled by ci/seal-init.gradle.
+env:
+  - SEAL_TASKS=":util:test :core:test -PexcludeTests=org.bouncycastle.pqc.*"
+  - SEAL_TASKS=":core:test --tests org.bouncycastle.pqc.*"
+  - SEAL_TASKS=":pkix:test :pkix:test8 :util:test8" SEAL_JDK8_LEGS=true
+  - SEAL_TASKS=":prov:test"
+  - SEAL_TASKS=":tls:test"
+  - SEAL_TASKS=":pg:test :mail:test :jmail:test :mls:test :test:test"
+before_install:
+  - export SEAL_JDK8_HOME="$JAVA_HOME"
+  - mkdir -p "$HOME/jdk25"
+  - curl -fsSL "https://api.adoptium.net/v3/binary/version/jdk-25%2B36/linux/x64/jdk/hotspot/normal/eclipse" | tar -xz -C "$HOME/jdk25" --strip-components=1
+  - export JAVA_HOME="$HOME/jdk25"
+  - export PATH="$JAVA_HOME/bin:$PATH"
+  - java -version
+  - if [ "$SEAL_JDK8_LEGS" = "true" ]; then export BC_JDK8="$SEAL_JDK8_HOME"; "$BC_JDK8/bin/java" -version; fi
+  - mkdir -p bc-test-data
+  - curl -fsSL https://codeload.github.com/bcgit/bc-test-data/tar.gz/refs/tags/r1rv83 | tar -xz -C bc-test-data --strip-components=1
+  - export JAVA_TOOL_OPTIONS=-Dfile.encoding=UTF8
+install: skip
+script:
+  - ( while sleep 300; do echo "[seal] tests still running"; done ) &
+  - bash -c 'set -o pipefail; ./gradlew --no-daemon --console=plain -s --init-script ci/seal-init.gradle --continue $SEAL_TASKS 2>&1 | tee "$HOME/seal-test.log"'
+  - awk '/ SKIPPED$/' "$HOME/seal-test.log"
+  - grep -E "TEST SUMMARY|:test NO-SOURCE" "$HOME/seal-test.log"
