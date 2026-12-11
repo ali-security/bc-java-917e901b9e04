@@ -50,6 +50,7 @@ import org.bouncycastle.asn1.x500.X500NameBuilder;
 import org.bouncycastle.asn1.x500.style.BCStyle;
 import org.bouncycastle.asn1.x509.AlgorithmIdentifier;
 import org.bouncycastle.asn1.x509.BasicConstraints;
+import org.bouncycastle.asn1.x509.DigestInfo;
 import org.bouncycastle.asn1.x509.Extension;
 import org.bouncycastle.asn1.x509.SubjectKeyIdentifier;
 import org.bouncycastle.cert.X509CertificateHolder;
@@ -1344,6 +1345,107 @@ public class PfxPduTest
             }
         });
         assertTrue(thrown.getMessage().contains("Key length must be present when using PBMAC1."));
+    }
+
+    // A PBMAC1 keyLength is attacker-controlled and read before any password/MAC check, so an
+    // oversized value must be rejected before the derivation it sizes runs, not after.
+    public void testPfxPduPBMac1KeyLengthBound()
+        throws Exception
+    {
+        PBMAC1Params pbmac1Params = new PBMAC1Params(
+            new AlgorithmIdentifier(PKCSObjectIdentifiers.id_PBKDF2,
+                new PBKDF2Params(Strings.toByteArray("saltsalt"), 1, 2000, new AlgorithmIdentifier(PKCSObjectIdentifiers.id_hmacWithSHA256))),
+            new AlgorithmIdentifier(PKCSObjectIdentifiers.id_hmacWithSHA512));
+
+        BcPKCS12PBMac1CalculatorBuilder builder = new BcPKCS12PBMac1CalculatorBuilder(pbmac1Params);
+
+        try
+        {
+            builder.build(passwd);
+            fail("no exception");
+        }
+        catch (IllegalStateException e)
+        {
+            assertEquals("keyLength 2000 greater than 1024", e.getMessage());
+        }
+    }
+
+    // The PBMAC1 iteration count is equally attacker-controlled, so it is held to the PKCS#12
+    // iteration count cap (org.bouncycastle.pkcs12.max_it_count, default 5,000,000) before deriving.
+    public void testPfxPduPBMac1IterationCountBound()
+        throws Exception
+    {
+        int[] hostile = { 5000001, Integer.MAX_VALUE };
+
+        for (int i = 0; i != hostile.length; i++)
+        {
+            PBMAC1Params pbmac1Params = new PBMAC1Params(
+                new AlgorithmIdentifier(PKCSObjectIdentifiers.id_PBKDF2,
+                    new PBKDF2Params(Strings.toByteArray("saltsalt"), hostile[i], 64, new AlgorithmIdentifier(PKCSObjectIdentifiers.id_hmacWithSHA256))),
+                new AlgorithmIdentifier(PKCSObjectIdentifiers.id_hmacWithSHA512));
+
+            try
+            {
+                new BcPKCS12PBMac1CalculatorBuilder(pbmac1Params).build(passwd);
+                fail("excessive PBMAC1 iteration count accepted: " + hostile[i]);
+            }
+            catch (IllegalStateException e)
+            {
+                assertEquals("iteration count " + hostile[i] + " greater than 5000000", e.getMessage());
+            }
+        }
+    }
+
+    // End to end: a PFX whose PBMAC1 parameters have been swapped for hostile ones must be refused
+    // by isMacValid() before the key derivation runs, whatever the password.
+    public void testPfxPduPBMac1HostileParamsRejected()
+        throws Exception
+    {
+        Pfx pfx = Pfx.getInstance(pkcs12WithPBMac1PBKdf2_a1);
+
+        // keyLength * 8 overflows to a negative bit count
+        PKCS12PfxPdu hostileKeyLength = createHostilePBMac1Pfx(pfx, 1, BigInteger.valueOf(268435456));
+        try
+        {
+            hostileKeyLength.isMacValid(new BcPKCS12PBMac1CalculatorBuilderProvider(), "1234".toCharArray());
+            fail("excessive PBMAC1 keyLength accepted");
+        }
+        catch (PKCSException e)
+        {
+            assertTrue("unexpected message: " + e.getMessage(), e.getMessage().indexOf("keyLength 268435456 greater than 1024") >= 0);
+        }
+
+        PKCS12PfxPdu hostileCount = createHostilePBMac1Pfx(pfx, Integer.MAX_VALUE, BigInteger.valueOf(32));
+        try
+        {
+            hostileCount.isMacValid(new BcPKCS12PBMac1CalculatorBuilderProvider(), "1234".toCharArray());
+            fail("excessive PBMAC1 iteration count accepted");
+        }
+        catch (PKCSException e)
+        {
+            assertTrue("unexpected message: " + e.getMessage(), e.getMessage().indexOf("iteration count " + Integer.MAX_VALUE + " greater than 5000000") >= 0);
+        }
+    }
+
+    // Swap the PBMAC1 parameters of a PFX for hand built ones, as an attacker supplied encoding
+    // would arrive, so that values the PBKDF2Params constructors would not emit can be represented.
+    private static PKCS12PfxPdu createHostilePBMac1Pfx(Pfx pfx, int iterationCount, BigInteger keyLength)
+    {
+        ASN1EncodableVector v = new ASN1EncodableVector();
+        v.add(new DEROctetString(Strings.toByteArray("saltsalt")));
+        v.add(new ASN1Integer(iterationCount));
+        v.add(new ASN1Integer(keyLength));
+        v.add(new AlgorithmIdentifier(PKCSObjectIdentifiers.id_hmacWithSHA256));
+
+        AlgorithmIdentifier macAlg = new AlgorithmIdentifier(PKCSObjectIdentifiers.id_PBMAC1,
+            new PBMAC1Params(
+                new AlgorithmIdentifier(PKCSObjectIdentifiers.id_PBKDF2, PBKDF2Params.getInstance(new DERSequence(v))),
+                new AlgorithmIdentifier(PKCSObjectIdentifiers.id_hmacWithSHA256)));
+
+        MacData macData = pfx.getMacData();
+
+        return new PKCS12PfxPdu(new Pfx(pfx.getAuthSafe(),
+            new MacData(new DigestInfo(macAlg, macData.getMac().getDigest()), macData.getSalt(), macData.getIterationCount().intValue())));
     }
 
     public void testBcEncryptedPrivateKeyInfo()

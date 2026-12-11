@@ -45,6 +45,9 @@ class PKCS12PBEUtils
     private static final String PKCS12_MAX_IT_COUNT = "org.bouncycastle.pkcs12.max_it_count";
     private static final BigInteger DEFAULT_MAX_IT_COUNT = BigInteger.valueOf(5000000);
 
+    // A PBMAC1 MAC key is 20-64 bytes; anything beyond this is rejected as abusive.
+    private static final BigInteger MAX_KEY_LENGTH = BigInteger.valueOf(1024);
+
     private static Map keySizes = new HashMap();
     private static Set noIvAlgs = new HashSet();
     private static Set desAlgs = new HashSet();
@@ -151,9 +154,9 @@ class PKCS12PBEUtils
         generator.init(
             Strings.toUTF8ByteArray(password),
             pbkdf2Params.getSalt(),
-            BigIntegers.intValueExact(pbkdf2Params.getIterationCount()));
+            validateIterationCount(pbkdf2Params.getIterationCount()));
 
-        CipherParameters key = generator.generateDerivedParameters(BigIntegers.intValueExact(pbkdf2Params.getKeyLength()) * 8);
+        CipherParameters key = generator.generateDerivedParameters(validateKeyLength(pbkdf2Params.getKeyLength()) * 8);
 
         hMac.init(key);
 
@@ -250,5 +253,31 @@ class PKCS12PBEUtils
         }
 
         return BigIntegers.intValueExact(ic);
+    }
+
+    /**
+     * Validate a PBKDF2 keyLength from a PBMAC1 protected PFX. As with the iteration count, the
+     * value arrives in a PFX whose MAC has not been checked yet and sizes the derivation output, so
+     * it has to be bounded before deriving; it is also multiplied by 8 at the call site, which
+     * overflows to a negative bit count for a large enough value.
+     *
+     * @param keyLength the keyLength from the wire.
+     * @return the validated keyLength in bytes.
+     * @throws IllegalStateException if the keyLength is absent, not positive, or larger than the
+     *         maximum supported.
+     */
+    private static int validateKeyLength(BigInteger keyLength)
+    {
+        if (keyLength == null || keyLength.signum() <= 0)
+        {
+            throw new IllegalStateException("keyLength must be positive");
+        }
+
+        if (keyLength.compareTo(MAX_KEY_LENGTH) > 0)
+        {
+            throw new IllegalStateException("keyLength " + keyLength + " greater than " + MAX_KEY_LENGTH);
+        }
+
+        return BigIntegers.intValueExact(keyLength);
     }
 }
