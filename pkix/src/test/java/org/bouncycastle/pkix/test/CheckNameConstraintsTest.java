@@ -1,9 +1,14 @@
 package org.bouncycastle.pkix.test;
 
+import java.math.BigInteger;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
 import java.security.Security;
 import java.security.cert.CertPath;
 import java.security.cert.CertPathBuilder;
 import java.security.cert.CertPathValidator;
+import java.security.cert.CertPathValidatorException;
 import java.security.cert.CertStore;
 import java.security.cert.CertificateFactory;
 import java.security.cert.CollectionCertStoreParameters;
@@ -17,16 +22,28 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
 import junit.framework.TestCase;
+import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.BasicConstraints;
+import org.bouncycastle.asn1.x509.Extension;
 import org.bouncycastle.asn1.x509.GeneralName;
+import org.bouncycastle.asn1.x509.GeneralNames;
 import org.bouncycastle.asn1.x509.GeneralSubtree;
+import org.bouncycastle.asn1.x509.KeyUsage;
+import org.bouncycastle.asn1.x509.NameConstraints;
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
+import org.bouncycastle.operator.ContentSigner;
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.bouncycastle.pkix.PKIXNameConstraintValidator;
 import org.bouncycastle.pkix.PKIXNameConstraintValidatorException;
 import org.bouncycastle.pkix.jcajce.PKIXCertPathReviewer;
+import org.bouncycastle.pkix.util.ErrorBundle;
 import org.bouncycastle.test.TestResourceFinder;
 
 public class CheckNameConstraintsTest 
@@ -123,6 +140,279 @@ public class CheckNameConstraintsTest
         param.setDate(new Date(1744869361113L)); // 17th April 2025
 
         cpv.validate(certPath, param);
+    }
+
+    /**
+     * RFC 5280 sec. 6.1.3 (b) and (c) apply the accumulated name constraints to every
+     * certificate in the path, the target certificate included - the self-issued exemption in
+     * sec. 4.2.1.10 is waived for the final certificate, and sec. 6.1.5 (wrap-up) does not
+     * revisit name constraints. PKIXCertPathReviewer drove the check from a loop
+     * bound of index &gt; 0, which is the bound the CA-only steps want; index 0 is the end-entity
+     * certificate under the standard CertPath ordering, so a leaf whose subject or SAN violated
+     * its issuing CA's constraints reviewed as valid with no errors at all, while
+     * CertPathValidator("PKIX") rejected the identical chain.
+     */
+    public void testNameConstraintsAppliedToLeaf()
+        throws Exception
+    {
+        Security.addProvider(new BouncyCastleProvider());
+
+        KeyPair ncRootKp = generateKeyPair();
+        KeyPair ncIntKp = generateKeyPair();
+
+        X500Name rootDn = new X500Name("CN=NC Test Root CA");
+        X500Name intDn = new X500Name("CN=NC Constrained Intermediate CA");
+
+        X509Certificate rootCert = generateRoot(rootDn, ncRootKp);
+        X509Certificate intCert = generateConstrainedCA(rootDn, ncRootKp, intDn, ncIntKp, "partner-a.example.com");
+
+        Set trust = new HashSet();
+        trust.add(new TrustAnchor(rootCert, null));
+
+        // a leaf the constrained CA was never authorised to vouch for
+        CertPath badPath = generatePath(intDn, ncIntKp, intCert, "attacker.evil.com");
+
+        PKIXParameters badParam = new PKIXParameters(trust);
+        badParam.setRevocationEnabled(false);
+
+        // ground truth: the trust-deciding validator rejects it
+        try
+        {
+            CertPathValidator.getInstance("PKIX", "BC").validate(badPath, badParam);
+            fail("CertPathValidator accepted a name-constraint-violating leaf");
+        }
+        catch (CertPathValidatorException e)
+        {
+            // expected
+        }
+
+        PKIXCertPathReviewer reviewer = new PKIXCertPathReviewer();
+        reviewer.init(badPath, badParam);
+        assertFalse("pkix reviewer accepted a name-constraint-violating leaf", reviewer.isValidCertPath());
+        assertTrue("pkix reviewer did not report the violation against the leaf, got "
+            + errorIds(reviewer),
+            hasError(reviewer, 0, "CertPathReviewer.notPermittedEmail"));
+
+        // compatibility control: a leaf inside the permitted subtree still reviews as valid
+        CertPath goodPath = generatePath(intDn, ncIntKp, intCert, "host.partner-a.example.com");
+
+        PKIXParameters goodParam = new PKIXParameters(trust);
+        goodParam.setRevocationEnabled(false);
+
+        CertPathValidator.getInstance("PKIX", "BC").validate(goodPath, goodParam);
+
+        PKIXCertPathReviewer okReviewer = new PKIXCertPathReviewer();
+        okReviewer.init(goodPath, goodParam);
+        assertTrue("pkix reviewer rejected a compliant leaf, got " + errorIds(okReviewer),
+            okReviewer.isValidCertPath());
+
+        org.bouncycastle.x509.PKIXCertPathReviewer okLegacy = new org.bouncycastle.x509.PKIXCertPathReviewer();
+        okLegacy.init(goodPath, goodParam);
+        assertTrue("legacy reviewer rejected a compliant leaf", okLegacy.isValidCertPath());
+    }
+
+    /**
+     * The remaining leaf vectors: a subject DN outside a permitted directoryName subtree, a
+     * SAN inside an excluded subtree, and a self-issued leaf (issuer == subject), which the
+     * RFC 5280 self-issued exemption must not cover when it is the target certificate.
+     */
+    public void testNameConstraintsAppliedToLeafSubjectExcludedAndSelfIssued()
+        throws Exception
+    {
+        Security.addProvider(new BouncyCastleProvider());
+
+        KeyPair ncRootKp = generateKeyPair();
+        KeyPair ncIntKp = generateKeyPair();
+
+        X500Name rootDn = new X500Name("CN=NC Test Root CA");
+        X500Name intDn = new X500Name("CN=NC Constrained Intermediate CA");
+
+        X509Certificate rootCert = generateRoot(rootDn, ncRootKp);
+
+        Set trust = new HashSet();
+        trust.add(new TrustAnchor(rootCert, null));
+
+        // subject DN outside a permitted directoryName subtree
+        GeneralSubtree permittedDn = new GeneralSubtree(
+            new GeneralName(new X500Name("C=US,O=Partner A")));
+        X509Certificate dnCA = generateConstrainedCA(rootDn, ncRootKp, intDn, ncIntKp,
+            new NameConstraints(new GeneralSubtree[]{permittedDn}, null));
+
+        assertLeafRejected(trust, generatePath(intDn, ncIntKp, dnCA,
+            new X500Name("C=US,O=Evil Corp,CN=attacker"), null), "CertPathReviewer.notPermittedDN");
+        assertLeafAccepted(trust, generatePath(intDn, ncIntKp, dnCA,
+            new X500Name("C=US,O=Partner A,CN=host"), null));
+
+        // SAN inside an excluded dNSName subtree
+        GeneralSubtree excludedDns = new GeneralSubtree(new GeneralName(GeneralName.dNSName, "evil.com"));
+        X509Certificate exCA = generateConstrainedCA(rootDn, ncRootKp, intDn, ncIntKp,
+            new NameConstraints(null, new GeneralSubtree[]{excludedDns}));
+
+        assertLeafRejected(trust, generatePath(intDn, ncIntKp, exCA, new X500Name("CN=attacker"),
+            new GeneralNames(new GeneralName(GeneralName.dNSName, "attacker.evil.com"))),
+            "CertPathReviewer.notPermittedEmail");
+        assertLeafAccepted(trust, generatePath(intDn, ncIntKp, exCA, new X500Name("CN=host"),
+            new GeneralNames(new GeneralName(GeneralName.dNSName, "host.partner-a.example.com"))));
+
+        // self-issued leaf (subject == issuer) with a SAN outside the permitted dNSName subtree
+        X509Certificate dnsCA = generateConstrainedCA(rootDn, ncRootKp, intDn, ncIntKp, "partner-a.example.com");
+
+        assertLeafRejected(trust, generatePath(intDn, ncIntKp, dnsCA, intDn,
+            new GeneralNames(new GeneralName(GeneralName.dNSName, "attacker.evil.com"))),
+            "CertPathReviewer.notPermittedEmail");
+    }
+
+    private static void assertLeafRejected(Set trust, CertPath path, String errorId)
+        throws Exception
+    {
+        PKIXParameters param = new PKIXParameters(trust);
+        param.setRevocationEnabled(false);
+
+        // ground truth: the trust-deciding validator rejects it
+        try
+        {
+            CertPathValidator.getInstance("PKIX", "BC").validate(path, param);
+            fail("CertPathValidator accepted a name-constraint-violating leaf");
+        }
+        catch (CertPathValidatorException e)
+        {
+            // expected
+        }
+
+        PKIXCertPathReviewer reviewer = new PKIXCertPathReviewer();
+        reviewer.init(path, param);
+        assertFalse("pkix reviewer accepted a name-constraint-violating leaf", reviewer.isValidCertPath());
+        assertTrue("pkix reviewer did not report " + errorId + " against the leaf, got " + errorIds(reviewer),
+            hasError(reviewer, 0, errorId));
+    }
+
+    private static void assertLeafAccepted(Set trust, CertPath path)
+        throws Exception
+    {
+        PKIXParameters param = new PKIXParameters(trust);
+        param.setRevocationEnabled(false);
+
+        CertPathValidator.getInstance("PKIX", "BC").validate(path, param);
+
+        PKIXCertPathReviewer reviewer = new PKIXCertPathReviewer();
+        reviewer.init(path, param);
+        assertTrue("pkix reviewer rejected a compliant leaf, got " + errorIds(reviewer),
+            reviewer.isValidCertPath());
+    }
+
+    private static KeyPair generateKeyPair()
+        throws Exception
+    {
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA", "BC");
+        kpg.initialize(2048);
+        return kpg.generateKeyPair();
+    }
+
+    private static X509Certificate sign(JcaX509v3CertificateBuilder builder, PrivateKey signerKey)
+        throws Exception
+    {
+        ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").setProvider("BC").build(signerKey);
+        return new JcaX509CertificateConverter().setProvider("BC").getCertificate(builder.build(signer));
+    }
+
+    private static X509Certificate generateRoot(X500Name rootDn, KeyPair rootKp)
+        throws Exception
+    {
+        JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
+            rootDn, BigInteger.valueOf(1), notBefore(), notAfter(), rootDn, rootKp.getPublic());
+        builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(true));
+        builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
+        return sign(builder, rootKp.getPrivate());
+    }
+
+    private static X509Certificate generateConstrainedCA(X500Name issuerDn, KeyPair issuerKp,
+        X500Name subjectDn, KeyPair subjectKp, String permittedDns)
+        throws Exception
+    {
+        GeneralSubtree permitted = new GeneralSubtree(new GeneralName(GeneralName.dNSName, permittedDns));
+        return generateConstrainedCA(issuerDn, issuerKp, subjectDn, subjectKp,
+            new NameConstraints(new GeneralSubtree[]{permitted}, null));
+    }
+
+    private static X509Certificate generateConstrainedCA(X500Name issuerDn, KeyPair issuerKp,
+        X500Name subjectDn, KeyPair subjectKp, NameConstraints nameConstraints)
+        throws Exception
+    {
+        JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
+            issuerDn, BigInteger.valueOf(2), notBefore(), notAfter(), subjectDn, subjectKp.getPublic());
+        builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(0));
+        builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
+        builder.addExtension(Extension.nameConstraints, true, nameConstraints);
+        return sign(builder, issuerKp.getPrivate());
+    }
+
+    private static CertPath generatePath(X500Name issuerDn, KeyPair issuerKp, X509Certificate issuerCert,
+        String leafDns)
+        throws Exception
+    {
+        return generatePath(issuerDn, issuerKp, issuerCert, new X500Name("CN=" + leafDns),
+            new GeneralNames(new GeneralName(GeneralName.dNSName, leafDns)));
+    }
+
+    private static CertPath generatePath(X500Name issuerDn, KeyPair issuerKp, X509Certificate issuerCert,
+        X500Name leafDn, GeneralNames leafSubjectAltNames)
+        throws Exception
+    {
+        KeyPair leafKp = generateKeyPair();
+        JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
+            issuerDn, BigInteger.valueOf(3), notBefore(), notAfter(),
+            leafDn, leafKp.getPublic());
+        builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
+        builder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
+        if (leafSubjectAltNames != null)
+        {
+            builder.addExtension(Extension.subjectAlternativeName, false, leafSubjectAltNames);
+        }
+        X509Certificate leafCert = sign(builder, issuerKp.getPrivate());
+
+        List chain = new ArrayList();
+        chain.add(leafCert);
+        chain.add(issuerCert);
+
+        return CertificateFactory.getInstance("X.509", "BC").generateCertPath(chain);
+    }
+
+    private static Date notBefore()
+    {
+        return new Date(System.currentTimeMillis() - 86400000L);
+    }
+
+    private static Date notAfter()
+    {
+        return new Date(System.currentTimeMillis() + 86400000L * 3650);
+    }
+
+    private static boolean hasError(PKIXCertPathReviewer certPathReviewer, int index, String id)
+    {
+        for (Iterator it = certPathReviewer.getErrors(index).iterator(); it.hasNext();)
+        {
+            ErrorBundle msg = (ErrorBundle)it.next();
+            if (id.equals(msg.getId()))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String errorIds(PKIXCertPathReviewer certPathReviewer)
+    {
+        StringBuffer sb = new StringBuffer();
+        List[] errors = certPathReviewer.getErrors();
+        for (int i = 0; i != errors.length; i++)
+        {
+            for (Iterator it = errors[i].iterator(); it.hasNext();)
+            {
+                ErrorBundle msg = (ErrorBundle)it.next();
+                sb.append('[').append(i - 1).append("] ").append(msg.getId()).append(' ');
+            }
+        }
+        return sb.toString();
     }
 
     /**
