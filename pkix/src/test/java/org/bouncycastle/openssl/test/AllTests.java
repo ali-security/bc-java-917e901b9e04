@@ -222,6 +222,9 @@ public class
         TestSuite suite = new TestSuite("OpenSSL Tests");
         
         suite.addTestSuite(AllTests.class);
+        // composite signature verification (JcaContentVerifierProviderBuilder.CompositeVerifier)
+        suite.addTest(TestSuite.createTest(CompositeKeyTest.class, "testRSAAndECCompositeGen"));
+        suite.addTest(TestSuite.createTest(CompositeKeyTest.class, "testCompositeSignatureStripping"));
         
         return new BCTestSetup(suite);
     }
